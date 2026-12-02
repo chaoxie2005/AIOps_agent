@@ -1,3 +1,4 @@
+"""查询腾讯云 CLS 指定时间范围内的日志。"""
 import json
 import os
 from pathlib import Path

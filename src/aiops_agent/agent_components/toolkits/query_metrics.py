@@ -1,3 +1,4 @@
+"""查询 Prometheus 当前时刻的指标数据。"""
 import os
 from pathlib import Path
 
