@@ -1,6 +1,7 @@
 """在意图识别前生成符合预算和保留要求的会话摘要。"""
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import groupby
@@ -18,8 +19,9 @@ from aiops_agent.graph_components.states.state import ChatTurn
 from aiops_agent.utils.prompt_loader import load_prompt
 
 
-_SUMMARY_TOKEN_LIMIT = 200 # 压缩后的摘要最大token数
-_MAX_CORRECTIONS = 2 # 最大允许的错误修正次数 
+_DEFAULT_COMPRESSION_RATIO = 4.0 # 原始历史 token 与摘要 token 的目标比例
+_MIN_SUMMARY_TOKENS = 64 # 摘要 token 下限，覆盖 JSON 结构和溯源编号开销
+_MAX_CORRECTIONS = 2 # 最大允许的错误修正次数
 _MAX_BATCH_CHUNKS = 8 # 最大批量处理的chunk数
 _TIGHTEN = "收紧措辞，不准新增事实。仅输出合规的 JSON 摘要，并使用可见的来源编号。"
 _COMPRESS_PROMPT = load_prompt("compress_history_prompt")
@@ -106,20 +108,52 @@ def _parse_summary(draft: str, allowed_refs: set[int]) -> list[dict[str, Any]] |
     return items
 
 
+def _batch_summary_cap(
+    source_tokens: int,
+    *,
+    available_tokens: int,
+    compression_ratio: float,
+    min_summary_tokens: int,
+) -> int:
+    """按目标压缩比和可用预算计算当前批次的摘要 token 上限。
+
+    Args:
+        source_tokens: 当前批次原文估算的 token 数。
+        available_tokens: 当前允许用于摘要的最大 token 数。
+        compression_ratio: 原始 token 与摘要 token 的目标比例。
+        min_summary_tokens: 摘要 token 下限。
+
+    Returns:
+        当前批次允许的摘要 token 上限。
+    """
+    # 压缩比非法时回退，避免动态预算出现除零或非数值结果。
+    ratio = compression_ratio
+    if not isinstance(ratio, (int, float)) or not math.isfinite(ratio) or ratio <= 0:
+        ratio = _DEFAULT_COMPRESSION_RATIO
+    # 预算下限只保证摘要结构可表达，不能超过实际可用预算。
+    target = math.ceil(source_tokens / ratio)
+    floor = min(max(1, min_summary_tokens), available_tokens)
+    return min(available_tokens, max(floor, target))
+
+
 async def _summarize(
-    evaluation: ContextEvaluation, model_client: ModelClient,
+    evaluation: ContextEvaluation, model_client: ModelClient, *,
+    compression_ratio: float = _DEFAULT_COMPRESSION_RATIO,
+    min_summary_tokens: int = _MIN_SUMMARY_TOKENS,
 ) -> str | None:
     """按输入预算分批合并历史，并验证每次生成的摘要。
 
     Args:
         evaluation: 包含可摘要切片和模型输入上限的历史评估。
         model_client: 提供模型调用和 Token 估算的客户端。
+        compression_ratio: 目标压缩比，原始 token 与摘要 token 的比值。
+        min_summary_tokens: 摘要 token 下限，覆盖 JSON 结构和溯源编号开销。
 
     Returns:
         通过长度校验的最终摘要。批次放不下或校验耗尽时返回 None。
     """
     model_client = client_for_node(model_client, "summary")
-    system = SystemMessage(content=f"{_COMPRESS_PROMPT}\n摘要必须在 {_SUMMARY_TOKEN_LIMIT} Token 以内。")
+    system = SystemMessage(content=_COMPRESS_PROMPT)
     correction = HumanMessage(content=_TIGHTEN)
     chunks = evaluation.compressible_chunks
     start = 0
@@ -138,11 +172,23 @@ async def _summarize(
             candidate = [system, HumanMessage(content=content)]
             if model_client.estimate_message_tokens([*candidate, correction]) > evaluation.input_token_limit:
                 break
+            # 先按静态提示词试探批次容量，确定批次后再注入动态上限。
             batch.append(entry)
             messages = candidate
         if not batch:
             return None
 
+        # 滚动摘要会覆盖上一版，因此按本批原文规模重新计算上限。
+        batch_source_tokens = sum(model_client.estimate_text_tokens(entry) for entry in batch)
+        batch_cap = _batch_summary_cap(
+            batch_source_tokens,
+            available_tokens=evaluation.input_token_limit,
+            compression_ratio=compression_ratio,
+            min_summary_tokens=min_summary_tokens,
+        )
+        # 提示词约束与长度校验共用 batch_cap，避免生成目标和验收标准不一致。
+        system = SystemMessage(content=f"{_COMPRESS_PROMPT}\n摘要必须在 {batch_cap} Token 以内。")
+        messages = [system, *messages[1:]]
         allowed_refs = {ref for claim in claims for ref in claim["refs"]}
         allowed_refs.update(range(start + 1, start + len(batch) + 1))
         request = messages
@@ -151,7 +197,7 @@ async def _summarize(
             draft = response.content
             if isinstance(draft, str) and draft.strip():
                 draft = draft.strip()
-                if model_client.estimate_text_tokens(draft) <= _SUMMARY_TOKEN_LIMIT:
+                if model_client.estimate_text_tokens(draft) <= batch_cap:
                     parsed = _parse_summary(draft, allowed_refs)
                     if parsed is not None:
                         claims = parsed
@@ -176,7 +222,9 @@ async def _summarize(
 
 async def compress_history_node(
     turns: Sequence[ChatTurn], prompt: Sequence[BaseMessage],
-    model_client: ModelClient, ingestion: TurnIngestion | None,
+    model_client: ModelClient, ingestion: TurnIngestion | None, *,
+    compression_ratio: float = _DEFAULT_COMPRESSION_RATIO,
+    min_summary_tokens: int = _MIN_SUMMARY_TOKENS,
 ) -> tuple[ContextEvaluation | None, str | None]:
     """评估历史并在超线时调用模型生成可信长度的摘要候选。
 
@@ -185,6 +233,8 @@ async def compress_history_node(
         prompt: 即将用于意图识别的系统提示和用户输入。
         model_client: 当前主图使用的模型客户端。
         ingestion: 绑定到当前会话的事件读取器。
+        compression_ratio: 目标压缩比，原始 token 与摘要 token 的比值。
+        min_summary_tokens: 摘要 token 下限，覆盖 JSON 结构和溯源编号开销。
 
     Returns:
         历史评估和可以注入本轮的压缩文本。沿用近期历史时文本为 None。
@@ -208,7 +258,11 @@ async def compress_history_node(
             return evaluation, None
         if not evaluation.compressible_chunks:
             return evaluation, protected
-        summary = await _summarize(evaluation, model_client)
+        summary = await _summarize(
+            evaluation, model_client,
+            compression_ratio=compression_ratio,
+            min_summary_tokens=min_summary_tokens,
+        )
         if summary is None:
             return evaluation, None
         combined = f"历史摘要：\n{summary}"

@@ -9,7 +9,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from aiops_agent.graph_components.graph import main_graph
 from aiops_agent.graph_components.nodes import chat_node
-from aiops_agent.graph_components.nodes.compress_history_node import compress_history_node
+from aiops_agent.graph_components.nodes.compress_history_node import (
+    _batch_summary_cap, compress_history_node,
+)
 
 
 _PROMPT = [SystemMessage(content="intent system"), HumanMessage(content="current question")]
@@ -30,6 +32,45 @@ def _client(responses=(), *, historical_tokens=71):
         estimate_text_tokens=len,
         ainvoke=AsyncMock(side_effect=responses),
     )
+
+
+@pytest.mark.parametrize(
+    ("source_tokens", "available_tokens", "ratio", "expected"),
+    [(400, 1000, 4.0, 100), (800, 1000, 4.0, 200), (8000, 300, 4.0, 300)],
+)
+def test_summary_cap_scales_with_source_and_budget(
+    source_tokens, available_tokens, ratio, expected,
+):
+    assert _batch_summary_cap(
+        source_tokens,
+        available_tokens=available_tokens,
+        compression_ratio=ratio,
+        min_summary_tokens=64,
+    ) == expected
+
+
+def test_summary_cap_falls_back_for_invalid_ratio_and_respects_floor():
+    assert _batch_summary_cap(
+        400, available_tokens=1000, compression_ratio=0, min_summary_tokens=64,
+    ) == 100
+    assert _batch_summary_cap(
+        100, available_tokens=1000, compression_ratio=4.0, min_summary_tokens=64,
+    ) == 64
+    assert _batch_summary_cap(
+        400, available_tokens=32, compression_ratio=4.0, min_summary_tokens=64,
+    ) == 32
+
+
+def test_summary_prompt_contains_dynamic_cap_from_batch_source_tokens():
+    model = _client([_summary("前八轮摘要", 1, 8), _summary("合并后的九轮摘要", 1, 9)])
+    turns = [_turn(f"第 {index} 个请求", f"第 {index} 个回复") for index in range(1, 10)]
+
+    _, history = asyncio.run(compress_history_node(turns, _PROMPT, model, None))
+
+    assert history is not None
+    system = model.ainvoke.await_args_list[0].args[0][0].content
+    assert "摘要必须在 66 Token 以内。" in system
+    assert "摘要必须在 200 Token 以内。" not in system
 
 
 def test_below_watermark_skips_archive_and_summary_model():
