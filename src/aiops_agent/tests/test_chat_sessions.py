@@ -1,4 +1,5 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi.testclient import TestClient
 from langchain.agents import create_agent
+from langchain_core.documents import Document
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
@@ -193,6 +195,59 @@ def _history(client, session_id, owner="alice"):
         原始 HTTP 响应，供测试检查状态码和消息内容。
     """
     return client.get(f"/sessions/{session_id}/messages", params={"user_id": owner})
+
+
+@pytest.mark.parametrize(("endpoint", "has_documents"), [("/chat", True), ("/chat/stream", False)])
+def test_knowledge_routes_through_rag_and_preserves_reply(storage, chat_model, monkeypatch, endpoint, has_documents):
+    """验证知识问答经过完整检索子图，结果进入回复和会话历史。"""
+    classifier, agent = chat_model
+    question = "按内部手册说明磁盘告警阈值"
+    subquery = "磁盘告警分级阈值"
+    material = "磁盘告警手册及处理规范"
+    classifier.side_effect = [
+        AIMessage(content='{"intent":"knowledge"}'),
+        AIMessage(content=json.dumps({
+            "original_question": question, "need_decomposition": False, "reason": "一个主题",
+            "sub_questions": [{"id": "q1", "question": subquery}],
+        })),
+    ]
+    retriever = SimpleNamespace(ainvoke=AsyncMock(return_value=[
+        Document(page_content=subquery, metadata={"parent_content": material}),
+    ] if has_documents else []))
+    nodes = main_graph.RagNodes(model_client=None, retriever=retriever)
+    monkeypatch.setattr(main_graph.RagNodes, "from_env", lambda: nodes)
+    create_agent_mock = Mock(return_value=agent)
+    monkeypatch.setattr(chat_node, "create_agent", create_agent_mock)
+    plan = AsyncMock()
+    monkeypatch.setattr(main_graph, "plan_node", plan)
+    expected = {"intent": "knowledge", "reply": f"Reply: {question}", "result": None}
+
+    with TestClient(app) as client:
+        session = _create(client)
+        response = client.post(endpoint, json=_message(session, question))
+        assert response.status_code == 200, response.text
+        if endpoint == "/chat/stream":
+            assert "event: error" not in response.text
+            assert "event: result" in response.text
+            payloads = [json.loads(line.removeprefix("data: ")) for line in response.text.splitlines()
+                        if line.startswith("data: ")]
+            assert payloads[-3:] == [{"stage": "rag"}, {"stage": "chat"}, expected]
+        else:
+            assert response.json() == expected
+        saved = _history(client, session).json()[1]
+        assert (saved["intent"], saved["content"], saved["result"]) == (
+            "knowledge", expected["reply"], None,
+        )
+
+    retriever.ainvoke.assert_awaited_once_with(subquery)
+    plan.assert_not_called()
+    assert [tool.name for tool in create_agent_mock.call_args.kwargs["tools"]] == ["recall_history"]
+    messages = agent.ainvoke.await_args.args[0]["messages"]
+    assert messages[-1].content == question
+    assert (material if has_documents else "未检索到相关文档") in messages[-2].content
+    events = list(storage.context_events.rows.values())
+    assert [event["kind"] for event in events] == (["user", "rag", "assistant"] if has_documents else ["user", "assistant"])
+    assert events[-1]["content"] == expected["reply"]
 
 
 def test_sessions_are_listed_before_first_turn_and_lookup_checks_owner(storage):

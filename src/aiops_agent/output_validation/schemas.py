@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from aiops_agent.graph_components.states.state import Intent
+
 
 class StrictModel(BaseModel):
     """拒绝未声明字段的基础 schema。"""
@@ -20,7 +22,7 @@ class StrictModel(BaseModel):
 class IntentOutput(StrictModel):
     """意图识别结果。"""
 
-    intent: Literal["chat", "aiops"]
+    intent: Intent
 
 
 class PlanStepModel(StrictModel):

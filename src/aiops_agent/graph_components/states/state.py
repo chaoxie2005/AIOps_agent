@@ -10,7 +10,7 @@ from typing_extensions import Required, TypedDict
 
 StepStatus = Literal["pending", "running", "completed", "failed", "skipped"]
 EvidenceSource = Literal["prometheus", "cls"]
-Intent = Literal["chat", "aiops"]
+Intent = Literal["chat", "knowledge", "aiops"]
 
 class TimeRange(TypedDict):
     """查询覆盖的时间范围；时间应带时区。"""
@@ -101,8 +101,8 @@ class OverviewOutput(TypedDict):
     """主图对外输出，包含处理意图、聊天回答或诊断结果。"""
 
     intent: Intent  # 本轮处理意图
-    reply: str | None  # 普通聊天回复；排障分支为 None
-    result: DiagnosisResult | None  # 排障结果；聊天分支为 None
+    reply: str | None  # 普通聊天或知识问答回复；排障分支为 None
+    result: DiagnosisResult | None  # 排障结果；其余分支为 None
 
 
 class ChatTurn(OverviewOutput):

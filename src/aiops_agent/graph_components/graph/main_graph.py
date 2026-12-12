@@ -89,7 +89,10 @@ class MainGraph:
             self.builder.add_node(terminal, self._record_turn)
             self.builder.add_edge(terminal, END)
         self.builder.add_edge("chat", terminal)
-        self.builder.add_edge("rag", "plan")
+        self.builder.add_conditional_edges(
+            "rag", lambda state: "chat" if state["intent"] == "knowledge" else "plan",
+            {"chat": "chat", "plan": "plan"},
+        )
         self.builder.add_conditional_edges("plan", plan_router, {
             "execute_step": "execute_step", "replan": "replan",
         }) # 这里加 "replan" 是处理无法开始执行的情况：planner 返回了空步骤列表。步骤预算为 0。避免直接调用执行节点会报“没有待执行的步骤”或“预算已耗尽”，所以交给 replanner 根据现有信息生成诊断结果，说明为什么无法继续。
@@ -130,18 +133,20 @@ class MainGraph:
         return await intent_node(state, self.model_client, compressed_history=self.compressed_history)
 
     async def _chat(self, state: OverviewState) -> dict:
-        """调用普通聊天节点，并传入本轮工具事件采集器。
+        """生成普通聊天或知识问答回复，并传入本轮工具事件采集器。
 
         Args:
-            state: 包含用户问题和会话历史的主图状态。
+            state: 包含用户问题、会话历史及本轮检索资料的主图状态。
 
         Returns:
-            包含普通聊天回复和空诊断结果的状态更新。
+            包含自然语言回复的状态更新。
         """
-        if self.rag_nodes is None:
-            self.rag_nodes = RagNodes.from_env()
-            self.rag_nodes.model_client = self.model_client
-        rag_tool = make_rag_search_tool(self.rag_nodes.retriever)
+        rag_tool = None
+        if state.get("intent") != "knowledge":
+            if self.rag_nodes is None:
+                self.rag_nodes = RagNodes.from_env()
+                self.rag_nodes.model_client = self.model_client
+            rag_tool = make_rag_search_tool(self.rag_nodes.retriever)
         return await chat_node(
             state, self.model_client, rag_tool, ingestion=self.ingestion,
             compressed_history=self.compressed_history, history_recall=self.history_recall,
@@ -228,13 +233,14 @@ class MainGraph:
             包含本轮完整问答的状态更新。
         """
         intent = state.get("intent") or "chat"
-        reply = state.get("reply")
-        result = state.get("result")
-        if intent == "aiops" and result is None:
-            fallback = fallback_replan("主图结束时没有诊断结果")
-            result = fallback["result"]
-        if intent == "chat" and not reply:
-            reply = "当前服务暂时无法生成可靠回复，请稍后重试。"
+        if intent == "aiops":
+            reply = None
+            result = state.get("result")
+            if result is None:
+                result = fallback_replan("主图结束时没有诊断结果")["result"]
+        else:
+            reply = state.get("reply") or "当前服务暂时无法生成可靠回复，请稍后重试。"
+            result = None
         turn: ChatTurn = {
             "query": state["query"],
             "intent": intent,
@@ -243,10 +249,10 @@ class MainGraph:
             "created_at": datetime.now(timezone.utc),
         }
         if self.ingestion is not None:
-            await self.ingestion.record("assistant", reply if intent == "chat" else result)
+            await self.ingestion.record("assistant", result if intent == "aiops" else reply)
         state["intent"] = intent
-        state["reply"] = reply if intent == "chat" else None
-        state["result"] = result if intent == "aiops" else None
+        state["reply"] = reply
+        state["result"] = result
         return {"turns": [turn]}
 
     async def ainvoke(self) -> OverviewOutput:
@@ -293,11 +299,11 @@ class MainGraph:
         result = state.get("result")
         if intent == "aiops" and result is None:
             result = fallback_replan("流程结束时没有诊断结果")["result"]
-        if intent == "chat" and not reply:
+        if intent != "aiops" and not reply:
             reply = "当前服务暂时无法生成可靠回复，请稍后重试。"
         return {
             "intent": intent,
-            "reply": reply if intent == "chat" else None,
+            "reply": reply if intent != "aiops" else None,
             "result": result if intent == "aiops" else None,
         }
 

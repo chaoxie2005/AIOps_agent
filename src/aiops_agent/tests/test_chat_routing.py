@@ -57,7 +57,7 @@ def fake_model(contents):
     ]))
 
 
-@pytest.mark.parametrize("intent,target", [("chat", "chat"), ("aiops", "rag")])
+@pytest.mark.parametrize("intent,target", [("chat", "chat"), ("knowledge", "rag"), ("aiops", "rag")])
 def test_intent_and_route(intent, target):
     """验证合法意图的解析、路由及用户消息传递。"""
     model = fake_model(['```json\n' + json.dumps({"intent": intent}) + '\n```'])

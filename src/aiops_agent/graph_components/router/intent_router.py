@@ -10,7 +10,7 @@ def intent_router(state: OverviewState) -> str:
         state: 包含 intent 的主状态。
 
     Returns:
-        普通聊天返回 chat，故障排查返回 rag。
+        普通聊天返回 chat，知识问答和故障排查返回 rag。
 
     Raises:
         ValueError: 意图缺失或不属于支持的分类。
@@ -18,6 +18,6 @@ def intent_router(state: OverviewState) -> str:
     intent = state.get("intent")
     if intent == "chat":
         return "chat"
-    if intent == "aiops":
+    if intent in {"knowledge", "aiops"}:
         return "rag"
-    raise ValueError("意图必须为 chat 或 aiops")
+    raise ValueError("意图必须为 chat、knowledge 或 aiops")

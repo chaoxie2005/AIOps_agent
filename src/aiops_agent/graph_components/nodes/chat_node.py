@@ -3,7 +3,7 @@
 import logging
 
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool
 
 from aiops_agent.agent_components.llm import ModelClient, client_for_node
@@ -66,18 +66,18 @@ async def intent_node(
 
 
 async def chat_node(
-    state: OverviewState, model_client: ModelClient, rag_tool: BaseTool,
+    state: OverviewState, model_client: ModelClient, rag_tool: BaseTool | None,
     *, ingestion: TurnIngestion | None = None, compressed_history: str | None = None,
     history_recall: HistoryRecall | None = None,
 ) -> dict:
-    """通过 Agent 按需检索知识库并回答本轮聊天消息。
+    """回答本轮消息，知识问答使用 RAG 子图已检索的资料。
 
     Agent 异常或无有效文本时返回明确的降级回复，不向 API 层抛未处理异常。
 
     Args:
-        state: 包含本轮用户问题和近期对话的主图状态。
+        state: 包含本轮用户问题、近期对话和检索资料的主图状态。
         model_client: 由主图注入的模型客户端。
-        rag_tool: 使用 make_rag_search_tool 创建的知识库检索工具。
+        rag_tool: 普通聊天可用的知识库检索工具，知识问答时为 None。
         ingestion: 本轮会话事件采集器，缺省时跳过归档。
         compressed_history: 通过预算校验的本轮压缩历史。
         history_recall: 当前会话的原文召回能力，可选。
@@ -87,7 +87,14 @@ async def chat_node(
     """
     try:
         messages = chat_agent_prompt.format_messages(question=state["query"])
-        tools = [rag_tool]
+        context = recent_messages(state, compressed_history=compressed_history)
+        if state.get("intent") == "knowledge":
+            documents = "\n\n".join(
+                f"[{doc['id']}] {doc['title']}\n{doc['content']}"
+                for doc in state.get("knowledge_documents", [])
+            )
+            context.append(HumanMessage(content=f"本轮知识库检索结果：\n{documents or '未检索到相关文档'}"))
+        tools = [rag_tool] if rag_tool is not None else []
         if history_recall is not None:
             tools.append(history_recall.make_tool(messages[0]))
         agent = create_agent(
@@ -96,8 +103,7 @@ async def chat_node(
             system_prompt=messages[0],
             middleware=[ingestion.tool_middleware("chat")] if ingestion is not None else [],
         )
-        history = recent_messages(state, compressed_history=compressed_history)
-        output = await agent.ainvoke({"messages": [*history, *messages[1:]]})
+        output = await agent.ainvoke({"messages": [*context, *messages[1:]]})
         output_messages = output.get("messages", [])
         response = output_messages[-1] if output_messages else None
         if (not isinstance(response, AIMessage) or response.tool_calls
