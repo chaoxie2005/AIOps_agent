@@ -752,7 +752,8 @@ async def run(args: argparse.Namespace) -> int:
         for plan in plans:
             try:
                 result = await _ingest_one(
-                    minio,
+                    minio=minio,
+                    ingestor=ingestor,
                     chunker=chunker,
                     bucket=args.bucket,
                     object_name=plan.key,
