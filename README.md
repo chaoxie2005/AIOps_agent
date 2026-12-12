@@ -27,7 +27,7 @@ LLM_API_KEY=your-chat-api-key
 
 # 知识库（上传和聊天必须指向同一个集合）
 MILVUS_URL=http://127.0.0.1:19530
-MILVUS_COLLECTION_NAME=camel_agent
+MILVUS_COLLECTION_NAME=aiops_agent
 BASE_URL=https://your-rag-model-service.example/v1
 MODEL_EMBEDDING_NAME=your-embedding-model
 MODEL_API_KEY=your-rag-api-key

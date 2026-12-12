@@ -13,3 +13,5 @@ wheels/
 .pytest_cache/
 
 .env
+
+/drafts/

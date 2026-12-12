@@ -9,7 +9,7 @@ from aiops_agent.rag_components.rerank import RerankModel
 from aiops_agent.rag_components.retriever.retriever import MilvusRetriever
 
 _DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
-_DEFAULT_COLLECTION = "camel_agent"
+_DEFAULT_COLLECTION = "aiops_agent"
 
 
 def _env(*names: str) -> str:
