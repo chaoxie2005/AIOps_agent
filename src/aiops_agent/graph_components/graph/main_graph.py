@@ -43,6 +43,7 @@ class MainGraph:
         checkpointer: BaseCheckpointSaver | None = None,
         thread_id: str | None = None,
         ingestion: TurnIngestion | None = None,
+        protect_original: bool = True,
     ):
         """保存输入并构建聊天与排障主图。
 
@@ -53,6 +54,7 @@ class MainGraph:
             checkpointer: 保存会话状态的 LangGraph 后端。
             thread_id: 启用 checkpoint 时使用的会话 ID。
             ingestion: 本轮会话事件采集器。缺省时跳过事件归档。
+            protect_original: 压缩时是否额外保留原文，不影响历史回查工具。
 
         Raises:
             ValueError: max_steps 不是非负整数，或 checkpointer 与 thread_id
@@ -66,9 +68,11 @@ class MainGraph:
         self.max_steps = max_steps # 允许执行的排障步骤上限，零表示直接进入诊断收尾。
         self.thread_id = thread_id # 会话 ID，用于 checkpoint 保存状态。
         self.ingestion = ingestion # 本轮会话事件采集器。缺省时跳过事件归档。
+        self.protect_original = protect_original
         self.rag_nodes = rag_nodes # 已初始化的排障依赖。缺省时按需创建。rag检索子图
         self.model_client = rag_nodes.model_client if rag_nodes is not None else ModelClient()
         self.context_evaluation: ContextEvaluation | None = None # 上下文评估结果
+        self.compression_trace: dict = {}  # 只记录本轮预算和诊断，不进入模型消息或 checkpoint。
         self.compressed_history: str | None = None # 压缩后的历史会话摘要
         self.history_recall: HistoryRecall | None = None
         self.execute_nodes = None # 已初始化的执行依赖。缺省时按需创建。
@@ -118,6 +122,7 @@ class MainGraph:
         )
         self.context_evaluation, self.compressed_history = await compress_history_node(
             turns, prompt, self.model_client, self.ingestion,
+            protect_original=self.protect_original, trace=self.compression_trace,
         )
         return {}
 

@@ -73,6 +73,38 @@ def test_summary_prompt_contains_dynamic_cap_from_batch_source_tokens():
     assert "摘要必须在 200 Token 以内。" not in system
 
 
+@pytest.mark.parametrize("protect", [False, True])
+def test_short_tail_uses_cumulative_budget_without_counting_retries(protect):
+    turns = [_turn("问题", "答" * 160) for _ in range(8)] + [_turn("最后", "短")]
+    # 最后一批的有效合并稿大于旧的 64 token 下限；前一批重试不能重复累计原文。
+    model = _client([AIMessage(content="坏格式"), _summary("第一批", 1), _summary("合" * 75, 1, 9)],
+                    historical_tokens=1600)
+    model.input_token_limit = 2000
+    trace = {}
+    _, history = asyncio.run(compress_history_node(turns, _PROMPT, model, None,
+                                                   protect_original=protect, trace=trace))
+    assert history and "合" * 75 in history
+    assert trace["status"] == "applied" and trace["batch_count"] == 2
+    first, last = trace["batches"]
+    assert first["retry_count"] == 1 and last["chunk_count"] == 1
+    assert last["cumulative_source_tokens"] == first["source_tokens"] + last["source_tokens"]
+    assert last["summary_token_cap"] == (last["cumulative_source_tokens"] + 3) // 4
+    assert 64 < last["actual_summary_tokens"] <= last["summary_token_cap"]
+    assert last["summary_token_cap"] >= first["summary_token_cap"]
+    assert "坏格式" not in json.dumps(trace, ensure_ascii=False)
+
+
+def test_trace_resets_and_limits_budget_to_remaining_window():
+    model = _client([_summary("摘要", 1)])
+    model.estimate_message_tokens.side_effect = [90, 60, 80, 95, 70]
+    trace = {}
+    _, history = asyncio.run(compress_history_node([_turn()], _PROMPT, model, None, trace=trace))
+    assert history and trace["batches"][0]["summary_token_cap"] == 40
+    asyncio.run(compress_history_node([_turn()], _PROMPT, model, None, trace=trace))
+    assert trace["reason"] == "below_watermark" and trace["batches"] == []
+    assert "final_input_tokens" not in trace
+
+
 def test_below_watermark_skips_archive_and_summary_model():
     model = _client(historical_tokens=70)
     ingestion = SimpleNamespace(read_history_tool_events=AsyncMock())
@@ -210,10 +242,14 @@ def test_main_graph_passes_history_to_intent_and_chat(monkeypatch, summary_fails
 
 def test_final_history_over_budget_is_not_injected():
     model = _client([_summary("短摘要", 1)])
-    model.estimate_message_tokens.side_effect = [71, 95, 50, 101]
-    _, history = asyncio.run(compress_history_node([_turn()], _PROMPT, model, None))
+    # 完整历史、预留问题与保护区、摘要请求均合规，只有最终渲染的消息超限。
+    model.estimate_message_tokens.side_effect = [71, 30, 50, 101]
+    trace = {}
+    _, history = asyncio.run(compress_history_node([_turn()], _PROMPT, model, None, trace=trace))
 
     assert history is None
+    assert trace["failure_reason"] == "final_input_over_budget"
+    assert trace["batches"][0]["status"] == "ok"
     model.ainvoke.assert_awaited_once()
 
 

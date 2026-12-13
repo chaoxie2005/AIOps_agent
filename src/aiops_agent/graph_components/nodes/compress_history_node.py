@@ -25,6 +25,10 @@ _MAX_CORRECTIONS = 2 # 最大允许的错误修正次数
 _MAX_BATCH_CHUNKS = 8 # 最大批量处理的chunk数
 _TIGHTEN = "收紧措辞，不准新增事实。仅输出合规的 JSON 摘要，并使用可见的来源编号。"
 _COMPRESS_PROMPT = load_prompt("compress_history_prompt")
+_PROTECTION_INSTRUCTION = (
+    "- 工具名称和参数、用户原话、堆栈会由程序单独保留。"
+    "无需逐字重复这些资料，但应保留理解结果所需的关系与背景。\n"
+)
 _TOOL_FIELDS = ("_id", "tool_call_id", "tool_name", "arguments", "status")
 logger = getLogger(__name__)
 
@@ -76,7 +80,11 @@ def _budget_messages(prompt: Sequence[BaseMessage], history: str) -> list[BaseMe
     return [prompt[0], HumanMessage(content=history), *prompt[1:]]
 
 
-def _parse_summary(draft: str, allowed_refs: set[int]) -> list[dict[str, Any]] | None:
+class _CompressionFailure(Exception):
+    """节点内部的固定原因码，不包含模型输出或异常正文。"""
+
+
+def _parse_summary(draft: str, allowed_refs: set[int]) -> list[dict[str, Any]]:
     """校验摘要条目和模型实际可见的来源编号。
 
     Args:
@@ -84,7 +92,7 @@ def _parse_summary(draft: str, allowed_refs: set[int]) -> list[dict[str, Any]] |
         allowed_refs: 本批输入和上一版有效摘要中出现的编号。
 
     Returns:
-        可用的摘要条目。格式错误或引用不在允许范围时返回 None。
+        可用的摘要条目。校验失败时抛出可用于重试诊断的原因码。
     """
     lines = draft.splitlines()
     if len(lines) >= 3 and lines[0] in {"```json", "```"} and lines[-1] == "```":
@@ -92,19 +100,19 @@ def _parse_summary(draft: str, allowed_refs: set[int]) -> list[dict[str, Any]] |
     try:
         items = json.loads(draft)
     except ValueError:
-        return None
+        raise _CompressionFailure("invalid_json") from None
     if not isinstance(items, list) or not items:
-        return None
+        raise _CompressionFailure("invalid_summary_schema")
     for item in items:
         if not isinstance(item, dict) or item.keys() != {"text", "refs"}:
-            return None
+            raise _CompressionFailure("invalid_summary_schema")
         text, refs = item["text"], item["refs"]
         if not isinstance(text, str) or not text.strip() or "[溯源" in text:
-            return None
+            raise _CompressionFailure("invalid_summary_text")
         if not isinstance(refs, list) or not refs or any(
             type(ref) is not int or ref not in allowed_refs for ref in refs
         ):
-            return None
+            raise _CompressionFailure("invalid_refs")
     return items
 
 
@@ -118,7 +126,7 @@ def _batch_summary_cap(
     """按目标压缩比和可用预算计算当前批次的摘要 token 上限。
 
     Args:
-        source_tokens: 当前批次原文估算的 token 数。
+        source_tokens: 截至当前批次累计参与摘要的原文 token，不重复计算旧摘要。
         available_tokens: 当前允许用于摘要的最大 token 数。
         compression_ratio: 原始 token 与摘要 token 的目标比例。
         min_summary_tokens: 摘要 token 下限。
@@ -136,82 +144,103 @@ def _batch_summary_cap(
     return min(available_tokens, max(floor, target))
 
 
+async def _generate_batch(
+    model: ModelClient, messages: list[BaseMessage], allowed_refs: set[int],
+    batch: dict[str, Any], limit: int,
+) -> list[dict[str, Any]]:
+    """每次尝试只记录长度和失败码。无效草稿可纠错，接口异常直接回退。"""
+    request = messages
+    correction = HumanMessage(content=_TIGHTEN)
+    for attempt in range(_MAX_CORRECTIONS + 1):
+        batch["retry_count"] = attempt
+        info = {"attempt": attempt + 1, "actual_summary_tokens": None, "failure_reason": None}
+        batch["attempts"].append(info)
+        batch["actual_summary_tokens"] = None
+        try:
+            response = await model.ainvoke(request)
+        except Exception as exc:
+            info["failure_reason"] = "model_error"
+            info["error_type"] = type(exc).__name__
+            raise _CompressionFailure("model_error") from None
+        draft = response.content.strip() if isinstance(response.content, str) else ""
+        tokens = model.estimate_text_tokens(draft) if draft else 0
+        info["actual_summary_tokens"] = batch["actual_summary_tokens"] = tokens
+        try:
+            if not draft:
+                raise _CompressionFailure("empty_summary")
+            if tokens > batch["summary_token_cap"]:
+                raise _CompressionFailure("summary_exceeds_token_cap")
+            return _parse_summary(draft, allowed_refs)
+        except _CompressionFailure as exc:
+            info["failure_reason"] = str(exc)
+            if attempt == _MAX_CORRECTIONS:
+                raise
+        # 分批时已为纠错指令留出空间；只有放得下时才回传无效草稿。
+        request = [*messages, correction]
+        if draft:
+            with_draft = [*messages, AIMessage(content=draft), correction]
+            if model.estimate_message_tokens(with_draft) <= limit:
+                request = with_draft
+    raise AssertionError("unreachable")
+
+
 async def _summarize(
     evaluation: ContextEvaluation, model_client: ModelClient, *,
-    compression_ratio: float = _DEFAULT_COMPRESSION_RATIO,
-    min_summary_tokens: int = _MIN_SUMMARY_TOKENS,
-) -> str | None:
-    """按输入预算分批合并历史，并验证每次生成的摘要。
-
-    Args:
-        evaluation: 包含可摘要切片和模型输入上限的历史评估。
-        model_client: 提供模型调用和 Token 估算的客户端。
-        compression_ratio: 目标压缩比，原始 token 与摘要 token 的比值。
-        min_summary_tokens: 摘要 token 下限，覆盖 JSON 结构和溯源编号开销。
-
-    Returns:
-        通过长度校验的最终摘要。批次放不下或校验耗尽时返回 None。
-    """
-    model_client = client_for_node(model_client, "summary")
-    system = SystemMessage(content=_COMPRESS_PROMPT)
+    protect_original: bool, available_tokens: int, trace: dict[str, Any],
+    compression_ratio: float, min_summary_tokens: int,
+) -> str:
+    """滚动合并：每批输出替换整份旧摘要，预算按已覆盖的全部原文计算。"""
+    model = client_for_node(model_client, "summary")
+    prompt = _COMPRESS_PROMPT.replace(
+        "{protection_instruction}\n", _PROTECTION_INSTRUCTION if protect_original else "",
+    )
     correction = HumanMessage(content=_TIGHTEN)
-    chunks = evaluation.compressible_chunks
-    start = 0
-    summary = "[]"
-    claims: list[dict[str, Any]] = []
+    chunks = evaluation.compressible_chunks if protect_original else evaluation.chunks
     source_refs = {
         index: f"turn:{chunk.source_id}" if chunk.source == "turn" else chunk.source_id
         for index, chunk in enumerate(chunks, start=1)
     }
+    start = cumulative_tokens = 0
+    summary = "[]"
+    claims: list[dict[str, Any]] = []
     while start < len(chunks):
-        batch = []
-        messages: list[BaseMessage] = []
+        batch = {
+            "batch_index": len(trace["batches"]) + 1, "chunk_count": 0,
+            "source_tokens": 0, "cumulative_source_tokens": cumulative_tokens,
+            "summary_token_cap": None, "actual_summary_tokens": None,
+            "retry_count": 0, "status": "running", "failure_reason": None, "attempts": [],
+        }
+        trace["batches"].append(batch)
+        entries = []
+        messages = []
         for index, chunk in enumerate(chunks[start:start + _MAX_BATCH_CHUNKS], start=start + 1):
             entry = f"来源编号 {index}，片 {chunk.part_index}：\n{chunk.text}"
-            content = "\n\n".join([f"已有摘要：\n{summary}", "本批历史：", *batch, entry])
+            entry_tokens = model.estimate_text_tokens(entry)
+            cap = _batch_summary_cap(
+                cumulative_tokens + entry_tokens, available_tokens=available_tokens,
+                compression_ratio=compression_ratio, min_summary_tokens=min_summary_tokens,
+            )
+            # 试放时就带上动态上限，避免最终提示词比试算的请求更长。
+            content = "\n\n".join([f"已有摘要：\n{summary}", "本批历史：", *entries, entry])
+            system = SystemMessage(content=f"{prompt}\n摘要必须在 {cap} Token 以内。")
             candidate = [system, HumanMessage(content=content)]
-            if model_client.estimate_message_tokens([*candidate, correction]) > evaluation.input_token_limit:
+            if model.estimate_message_tokens([*candidate, correction]) > evaluation.input_token_limit:
                 break
-            # 先按静态提示词试探批次容量，确定批次后再注入动态上限。
-            batch.append(entry)
+            entries.append(entry)
             messages = candidate
-        if not batch:
-            return None
+            cumulative_tokens += entry_tokens
+            batch["source_tokens"] += entry_tokens
+            batch.update(chunk_count=len(entries), cumulative_source_tokens=cumulative_tokens,
+                         summary_token_cap=cap)
+        if not entries:
+            raise _CompressionFailure("batch_input_over_budget")
 
-        # 滚动摘要会覆盖上一版，因此按本批原文规模重新计算上限。
-        batch_source_tokens = sum(model_client.estimate_text_tokens(entry) for entry in batch)
-        batch_cap = _batch_summary_cap(
-            batch_source_tokens,
-            available_tokens=evaluation.input_token_limit,
-            compression_ratio=compression_ratio,
-            min_summary_tokens=min_summary_tokens,
-        )
-        # 提示词约束与长度校验共用 batch_cap，避免生成目标和验收标准不一致。
-        system = SystemMessage(content=f"{_COMPRESS_PROMPT}\n摘要必须在 {batch_cap} Token 以内。")
-        messages = [system, *messages[1:]]
         allowed_refs = {ref for claim in claims for ref in claim["refs"]}
-        allowed_refs.update(range(start + 1, start + len(batch) + 1))
-        request = messages
-        for attempt in range(_MAX_CORRECTIONS + 1):
-            response = await model_client.ainvoke(request)
-            draft = response.content
-            if isinstance(draft, str) and draft.strip():
-                draft = draft.strip()
-                if model_client.estimate_text_tokens(draft) <= batch_cap:
-                    parsed = _parse_summary(draft, allowed_refs)
-                    if parsed is not None:
-                        claims = parsed
-                        summary = json.dumps(claims, ensure_ascii=False, separators=(",", ":"))
-                        break
-            if attempt == _MAX_CORRECTIONS:
-                return None
-            retry = [*messages, correction]
-            if isinstance(draft, str) and draft.strip():
-                with_draft = [*messages, AIMessage(content=draft), correction]
-                if model_client.estimate_message_tokens(with_draft) <= evaluation.input_token_limit:
-                    retry = with_draft
-            request = retry
-        start += len(batch)
+        allowed_refs.update(range(start + 1, start + len(entries) + 1))
+        claims = await _generate_batch(model, messages, allowed_refs, batch, evaluation.input_token_limit)
+        summary = json.dumps(claims, ensure_ascii=False, separators=(",", ":"))
+        batch["status"] = "ok"
+        start += len(entries)
 
     lines = []
     for claim in claims:
@@ -223,53 +252,78 @@ async def _summarize(
 async def compress_history_node(
     turns: Sequence[ChatTurn], prompt: Sequence[BaseMessage],
     model_client: ModelClient, ingestion: TurnIngestion | None, *,
+    protect_original: bool = True,
     compression_ratio: float = _DEFAULT_COMPRESSION_RATIO,
     min_summary_tokens: int = _MIN_SUMMARY_TOKENS,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[ContextEvaluation | None, str | None]:
-    """评估历史并在超线时调用模型生成可信长度的摘要候选。
-
-    Args:
-        turns: 当前会话的已完成问答。
-        prompt: 即将用于意图识别的系统提示和用户输入。
-        model_client: 当前主图使用的模型客户端。
-        ingestion: 绑定到当前会话的事件读取器。
-        compression_ratio: 目标压缩比，原始 token 与摘要 token 的比值。
-        min_summary_tokens: 摘要 token 下限，覆盖 JSON 结构和溯源编号开销。
-
-    Returns:
-        历史评估和可以注入本轮的压缩文本。沿用近期历史时文本为 None。
-    """
+    """压缩失败仍返回近期历史回退信号。可选 trace 只接收本轮统计，不含原文。"""
+    if trace is None:
+        trace = {}
+    trace.clear()
+    trace.update(status="skipped", failure_reason=None, total_chunks=0, summary_chunks=0,
+                 batch_count=0, batches=[], protect_original=protect_original)
     input_limit = getattr(model_client, "input_token_limit", None)
     if input_limit is None:
+        trace["reason"] = "unknown_input_limit"
         return None, None
     evaluation = None
+    stage = "evaluate_history"
     try:
         evaluation = evaluate_history(turns, prompt, input_limit, model_client.estimate_message_tokens)
         if not evaluation.needs_compression:
+            trace["reason"] = "below_watermark"
             return evaluation, None
+        stage = "read_history"
         events = await ingestion.read_history_tool_events() if ingestion is not None else []
         tool_chunks = tuple(chunk for event in events for chunk in tool_result_chunks(event))
         evaluation = replace(evaluation, chunks=evaluation.chunks + tool_chunks)
+        trace["total_chunks"] = len(evaluation.chunks)
+        trace["summary_chunks"] = len(evaluation.compressible_chunks if protect_original else evaluation.chunks)
         if not evaluation.chunks:
-            return evaluation, None
+            raise _CompressionFailure("no_history_chunks")
 
-        protected = _protected_history(turns, events, evaluation)
-        if model_client.estimate_message_tokens(_budget_messages(prompt, protected)) > input_limit:
-            return evaluation, None
-        if not evaluation.compressible_chunks:
+        stage = "reserve_budget"
+        protected = _protected_history(turns, events, evaluation) if protect_original else ""
+        if not trace["summary_chunks"]:
+            if model_client.estimate_message_tokens(_budget_messages(prompt, protected)) > input_limit:
+                raise _CompressionFailure("protected_over_budget")
+            trace["status"] = "protected_only"
             return evaluation, protected
+        suffix = f"\n\n{protected}" if protected else ""
+        prefix = "历史摘要：\n"
+        reserved = model_client.estimate_message_tokens(_budget_messages(prompt, prefix + suffix))
+        available = max(0, input_limit - reserved)
+        output_limit = getattr(getattr(model_client, "model", None), "max_tokens", None)
+        if type(output_limit) is int and output_limit > 0:
+            available = min(available, output_limit)
+        trace.update(reserved_input_tokens=reserved, available_summary_tokens=available)
+        if not available:
+            raise _CompressionFailure("protected_over_budget" if protected else "no_summary_budget")
+
+        stage = "summarize"
         summary = await _summarize(
-            evaluation, model_client,
-            compression_ratio=compression_ratio,
+            evaluation, model_client, protect_original=protect_original, trace=trace,
+            available_tokens=available, compression_ratio=compression_ratio,
             min_summary_tokens=min_summary_tokens,
         )
-        if summary is None:
-            return evaluation, None
-        combined = f"历史摘要：\n{summary}"
-        if protected:
-            combined += f"\n\n{protected}"
-        if model_client.estimate_message_tokens(_budget_messages(prompt, combined)) <= input_limit:
-            return evaluation, combined
+        stage = "inject"
+        combined = prefix + summary + suffix
+        # JSON 渲染成带来源 ID 的文本后长度可能变化，仍需校验实际注入消息。
+        trace["final_input_tokens"] = model_client.estimate_message_tokens(_budget_messages(prompt, combined))
+        if trace["final_input_tokens"] > input_limit:
+            raise _CompressionFailure("final_input_over_budget")
+        trace["status"] = "applied"
+        return evaluation, combined
+    except _CompressionFailure as exc:
+        reason = str(exc)
     except Exception as exc:
-        logger.warning("历史压缩失败，沿用近期会话历史（%s）", type(exc).__name__)
+        reason = f"{stage}_error"
+        trace["error_type"] = type(exc).__name__
+    finally:
+        trace["batch_count"] = len(trace["batches"])
+    trace.update(status="fallback", failure_reason=reason, failure_stage=stage)
+    if trace["batches"] and trace["batches"][-1]["status"] == "running":
+        trace["batches"][-1].update(status="failed", failure_reason=reason)
+    logger.warning("历史压缩失败，沿用近期会话历史（%s，批次数 %s）", reason, trace["batch_count"])
     return evaluation, None
