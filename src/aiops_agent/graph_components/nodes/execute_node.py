@@ -202,7 +202,7 @@ class ExecuteNodes:
     """保存执行子图的依赖，通过方法转发到已有节点函数。"""
 
     def __init__(
-        self, model_client: ModelClient, rag_tool: BaseTool, max_tool_calls: int = 3,
+        self, model_client: ModelClient, rag_tool: BaseTool, max_tool_calls: int = 8,
         *, ingestion: TurnIngestion | None = None, history_recall: HistoryRecall | None = None,
         compressed_history: str | None = None,
     ) -> None:

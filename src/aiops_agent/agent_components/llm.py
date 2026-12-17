@@ -19,7 +19,7 @@ NODE_TEMPERATURES = {
     "plan": 0.1, # 计划节点温度
     "replan": 0.1, # 重规划节点温度
     "execute": 0.1, # 执行节点温度
-    "chat": 0.6, # 对话节点温度
+    "chat": 0.5, # 对话节点温度
 }
 
 
