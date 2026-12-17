@@ -9,6 +9,7 @@ from loguru import logger
 
 from aiops_agent.agent_components.llm import ModelClient, client_for_node
 from aiops_agent.agent_components.memory.ingestion import TurnIngestion
+from aiops_agent.agent_components.toolkits.query_logs import query_logs
 from aiops_agent.agent_components.toolkits.query_metrics import query_metrics
 from aiops_agent.agent_components.toolkits.rag_search import make_rag_search_tool
 from aiops_agent.agent_components.toolkits.recall_history import HistoryRecall
@@ -131,7 +132,7 @@ async def execute_node(
         if ingestion is not None:
             middleware.append(ingestion.tool_middleware(step_id))
         middleware.append(handle_tool_error)
-        tools = [rag_tool, query_metrics]
+        tools = [rag_tool, query_metrics, query_logs]
         if history_recall is not None:
             tools.append(history_recall.make_tool(messages[0]))
         if compressed_history is not None:

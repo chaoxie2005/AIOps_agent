@@ -1,0 +1,18 @@
+local.file_match "aiops_logs" {
+  path_targets = [{
+    __path__ = "/var/log/aiops/*.log"
+    job      = "aiops-agent"
+    env      = "development"
+  }]
+}
+
+loki.source.file "aiops_logs" {
+  targets    = local.file_match.aiops_logs.targets
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
